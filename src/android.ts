@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import * as xml from "fast-xml-parser";
 
 import { ActionableError, Button, InstalledApp, Robot, ScreenElement, ScreenElementRect, ScreenSize, SwipeDirection, Orientation } from "./robot";
+import { UiAutomator2Server } from "./uiautomator2";
 
 export interface AndroidDevice {
 	deviceId: string;
@@ -71,8 +72,13 @@ const MAX_BUFFER_SIZE = 1024 * 1024 * 4;
 type AndroidDeviceType = "tv" | "mobile";
 
 export class AndroidRobot implements Robot {
+	private uiautomator2Server: UiAutomator2Server;
+	private useUiAutomator2: boolean;
 
 	public constructor(private deviceId: string) {
+		this.uiautomator2Server = new UiAutomator2Server(deviceId);
+		// Enable uiautomator2 mode via environment variable for screens with continuous animations
+		this.useUiAutomator2 = process.env.UIAUTOMATOR2_MODE === "true";
 	}
 
 	public adb(...args: string[]): Buffer {
@@ -348,10 +354,96 @@ export class AndroidRobot implements Robot {
 	}
 
 	public async getElementsOnScreen(): Promise<ScreenElement[]> {
+		// If uiautomator2 mode is enabled, use it (for screens with continuous animations)
+		if (this.useUiAutomator2) {
+			try {
+				if (await this.uiautomator2Server.ensureRunning()) {
+					const pageSource = await this.uiautomator2Server.getPageSource();
+					const parser = new xml.XMLParser({
+						ignoreAttributes: false,
+						attributeNamePrefix: "",
+						preserveOrder: true,
+					});
+					const parsedArray = parser.parse(pageSource);
+					const hierarchyWrapper = parsedArray.find((item: any) => item.hierarchy);
+					if (hierarchyWrapper?.hierarchy) {
+						return this.collectElementsFromOrderedXml(hierarchyWrapper.hierarchy);
+					}
+				}
+			} catch {
+				// Fall through to traditional uiautomator dump
+			}
+		}
+
+		// Default: use traditional uiautomator dump
 		const parsedXml = await this.getUiAutomatorXml();
-		const hierarchy = parsedXml.hierarchy;
-		const elements = this.collectElements(hierarchy.node);
+		return this.collectElements(parsedXml.hierarchy.node);
+	}
+
+	private collectElementsFromOrderedXml(nodes: any[]): ScreenElement[] {
+		const elements: ScreenElement[] = [];
+
+		for (const node of nodes) {
+			// Get the tag name (first key that's not :@)
+			const tagName = Object.keys(node).find(k => k !== ":@");
+			if (!tagName) {
+				continue;
+			}
+
+			const attrs = node[":@"] || {};
+			const children = node[tagName];
+
+			// Recursively collect from children
+			if (Array.isArray(children)) {
+				elements.push(...this.collectElementsFromOrderedXml(children));
+			}
+
+			// Extract element if it has text or content-desc
+			const text = attrs?.text;
+			const contentDesc = attrs?.["content-desc"];
+			const hint = attrs?.hint;
+
+			if (text || contentDesc || hint) {
+				const bounds = attrs?.bounds || "";
+				const rect = this.parseBounds(bounds);
+
+				if (rect.width > 0 && rect.height > 0) {
+					const element: ScreenElement = {
+						type: attrs?.class || tagName,
+						text: text,
+						label: contentDesc || hint || "",
+						rect,
+					};
+
+					if (attrs?.focused === "true") {
+						element.focused = true;
+					}
+
+					const resourceId = attrs?.["resource-id"];
+					if (resourceId) {
+						element.identifier = resourceId;
+					}
+
+					elements.push(element);
+				}
+			}
+		}
+
 		return elements;
+	}
+
+	private parseBounds(bounds: string): ScreenElementRect {
+		const match = bounds.match(/^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/);
+		if (!match) {
+			return { x: 0, y: 0, width: 0, height: 0 };
+		}
+		const [, left, top, right, bottom] = match.map(Number);
+		return {
+			x: left,
+			y: top,
+			width: right - left,
+			height: bottom - top,
+		};
 	}
 
 	public async terminateApp(packageName: string): Promise<void> {
@@ -463,20 +555,39 @@ export class AndroidRobot implements Robot {
 	}
 
 	private async getUiAutomatorDump(): Promise<string> {
+		let idleStateErrorCount = 0;
+
 		for (let tries = 0; tries < 10; tries++) {
 			const dump = this.adb("exec-out", "uiautomator", "dump", "/dev/tty").toString();
-			// note: we're not catching other errors here. maybe we should check for <?xml
+
 			if (dump.includes("null root node returned by UiTestAutomationBridge")) {
-				// uncomment for debugging
-				// const screenshot = await this.getScreenshot();
-				// console.error("Failed to get UIAutomator XML. Here's a screenshot: " + screenshot.toString("base64"));
+				continue;
+			}
+
+			// Track "ERROR: could not get idle state." errors
+			if (dump.includes("ERROR: could not get idle state")) {
+				idleStateErrorCount++;
+				continue;
+			}
+
+			if (!dump.includes("<?xml")) {
 				continue;
 			}
 
 			return dump.substring(dump.indexOf("<?xml"));
 		}
 
-		throw new ActionableError("Failed to get UIAutomator XML");
+		// Provide helpful error message if idle state errors were the cause
+		if (idleStateErrorCount >= 5) {
+			throw new ActionableError(
+				"Failed to get screen elements: the screen has continuous animations that prevent UIAutomator from capturing the UI hierarchy. " +
+				"To handle this, you can enable uiautomator2 mode by setting the environment variable UIAUTOMATOR2_MODE=true. " +
+				"This requires installing the appium-uiautomator2-server APKs on the device. " +
+				"See https://github.com/mobile-next/mobile-mcp#uiautomator2-mode-for-animated-screens for setup instructions."
+			);
+		}
+
+		throw new ActionableError("Failed to get UIAutomator XML. Please ensure the screen is stable and try again.");
 	}
 
 	private async getUiAutomatorXml(): Promise<UiAutomatorXml> {

@@ -445,6 +445,39 @@ On iOS, you'll need Xcode and to run the Simulator before using Mobile MCP with 
 - `xcrun simctl list`
 - `xcrun simctl boot "iPhone 16"`
 
+### UIAutomator2 Mode for Animated Screens
+
+If you encounter errors like "could not get idle state" when using `mobile_list_elements_on_screen` on Android screens with continuous animations (e.g., loading spinners, video players), you can enable UIAutomator2 mode.
+
+#### Step 1: Install UIAutomator2 Server APKs
+
+Download and install the [appium-uiautomator2-server](https://github.com/appium/appium-uiautomator2-server/releases) APKs on your device:
+
+```bash
+adb install appium-uiautomator2-server-v9.10.0.apk
+adb install appium-uiautomator2-server-debug-androidTest.apk
+```
+
+#### Step 2: Enable UIAutomator2 Mode
+
+Add the `UIAUTOMATOR2_MODE` environment variable to your MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "mobile-mcp": {
+      "command": "npx",
+      "args": ["-y", "@mobilenext/mobile-mcp@latest"],
+      "env": {
+        "UIAUTOMATOR2_MODE": "true"
+      }
+    }
+  }
+}
+```
+
+This mode uses the UIAutomator2 server which doesn't wait for the screen to be idle, making it suitable for screens with continuous animations.
+
 # Thanks to all contributors ❤️
 
 ### We appreciate everyone who has helped improve this project.
